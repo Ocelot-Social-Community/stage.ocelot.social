@@ -8,25 +8,68 @@ on:
     paths-ignore:
       - 'flux/**'
       - 'helmfile/**'
-  # Started by ocelot.social's docker-push workflow whenever the branch release-please keeps for the
-  # next release has its images in the registry: stage runs what the next release will be. It
-  # passes that commit's immutable `sha-<40 hex>` tag, which wins over $OCELOT_VERSION in .env;
-  # by hand, leave it empty to build on .env's version.
+  # Started by ocelot.social's docker-push workflow for every branch whose images are in its
+  # registry, with the branch and the commit: ocelot.social says what changed, this repo decides
+  # (job `decide`) whether OCELOT_VERSION in .env asks for it. By hand: leave everything empty to
+  # build on .env, or give ocelot-version to build that tag whatever .env says.
   workflow_dispatch:
     inputs:
       ocelot-version:
-        description: ocelot.social image tag to build on (empty = OCELOT_VERSION from .env)
+        description: ocelot.social image tag to build on, whatever .env says (empty = OCELOT_VERSION from .env)
+        required: false
+        type: string
+      ocelot-ref:
+        description: set by ocelot.social — the branch whose images are new
+        required: false
+        type: string
+      ocelot-sha:
+        description: set by ocelot.social — its commit, full sha
         required: false
         type: string
 
-# One build per ref at a time, the newest wins: ocelot.social dispatches on every merge, and an
-# older build finishing last would point the branch tag back at older images.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+# ocelot.social calls for every branch, most of them of no interest here: tell the runs apart.
+run-name: ${{ inputs.ocelot-ref && format('ocelot.social {0} {1}', inputs.ocelot-ref, inputs.ocelot-sha) || '' }}
+
+# No concurrency for the whole workflow: a call for a branch .env does not follow would cancel the
+# build of one it does. The build job below has it — only what is built competes.
 
 jobs:
+  # Which ocelot.social tag to build on, or nothing: scripts/ocelot-version.sh, where the rules
+  # are written down.
+  decide:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      version: ${{ steps.decide.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@eef61447b9ff4aafe5dcd4e0bbf5d482be7e7871 # v4.1.7
+        with:
+          sparse-checkout: |
+            .env
+            scripts/ocelot-version.sh
+          sparse-checkout-cone-mode: false
+      - name: Decide
+        id: decide
+        env:
+          FORCED: ${{ inputs.ocelot-version }}
+          REF: ${{ inputs.ocelot-ref }}
+          SHA: ${{ inputs.ocelot-sha }}
+        run: |
+          result=$(bash scripts/ocelot-version.sh .env "$FORCED" "$REF" "$SHA")
+          echo "$result" >> "$GITHUB_OUTPUT"
+          echo "::notice::${result##*reason=}"
+
   build-and-push-images:
+    needs: decide
+    if: needs.decide.outputs.build == 'true'
+    # One build at a time, the newest wins: an older build finishing last would roll out older
+    # images. Only runs that build get here.
+    concurrency:
+      group: ${{ github.workflow }}-build-${{ github.ref }}-${{ matrix.app.name }}
+      cancel-in-progress: true
     strategy:
       matrix:
         app:
@@ -60,13 +103,10 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Read $OCELOT_VERSION from file
-        run: cat .env >> "$GITHUB_ENV"
-      - name: Take the dispatched ocelot.social version over .env's
-        if: inputs.ocelot-version != ''
+      - name: The ocelot.social version decided on
         env:
-          DISPATCHED: ${{ inputs.ocelot-version }}
-        run: echo "OCELOT_VERSION=${DISPATCHED}" >> "$GITHUB_ENV"
+          DECIDED: ${{ needs.decide.outputs.version }}
+        run: echo "OCELOT_VERSION=${DECIDED}" >> "$GITHUB_ENV"
       # `<branch>-<run number>-<sha7>`, the tag roll-out-staging writes into flux/staging/.
       # The run number, not the commit time: a dispatched rebuild of the same commit on newer
       # ocelot.social images has to win over the build before it, and it is the same for every image
