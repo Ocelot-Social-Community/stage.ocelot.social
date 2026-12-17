@@ -34,7 +34,7 @@ spec:
     global:
       image:
         # The newest image build of this repo's master, written by publish.yml (roll-out-staging).
-        tag: master-1423-19d90e1 # image tag: written by publish.yml
+        tag: master-1426-cdca306 # image tag: written by publish.yml
         pullPolicy: Always
     backend:
       image:
